@@ -289,84 +289,36 @@ def get_add_members_dialog(page: Page):
     raise RuntimeError("Add members dialog is not open.")
 
 
-FILL_FIELD_JS = """
-({ labelText, value, index }) => {
-  const isDialog = (el) => {
-    const text = el.innerText || '';
-    return text.includes('Group members') && text.includes('Welcome message');
-  };
+def get_dialog_field(page: Page, *, label: str, index: int | None = None):
+    dialog = get_add_members_dialog(page)
+    candidates = []
+    if index is not None:
+        candidates.append(dialog.locator("textarea").nth(index))
+    candidates.extend(
+        [
+            dialog.get_by_role("textbox", name=re.compile(re.escape(label), re.I)),
+            dialog.get_by_label(re.compile(re.escape(label), re.I)),
+        ]
+    )
+    for candidate in candidates:
+        if candidate.count() > 0:
+            return candidate.first
+    raise RuntimeError(f"Could not find the '{label}' field in the Add members dialog.")
 
-  let root =
-    document.querySelector('[data-gg-dialog="add-members"]') ||
-    document.querySelector('[role="dialog"]');
 
-  if (!root || !isDialog(root)) {
-    let best = null;
-    let bestArea = Number.POSITIVE_INFINITY;
-    for (const el of document.querySelectorAll('div, [role="dialog"]')) {
-      if (!isDialog(el)) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 200 || rect.height < 200) continue;
-      const area = rect.width * rect.height;
-      if (area < bestArea) {
-        bestArea = area;
-        best = el;
-      }
-    }
-    root = best;
-  }
-  if (!root) return { ok: false, reason: 'dialog not found' };
-
-  const setValue = (field) => {
-    field.focus();
-    if (field.tagName === 'TEXTAREA' || field.tagName === 'INPUT') {
-      field.value = value;
-    } else if (field.isContentEditable) {
-      field.textContent = value;
-    } else {
-      return false;
-    }
-    field.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
-    field.dispatchEvent(new Event('change', { bubbles: true }));
-    field.dispatchEvent(new Event('blur', { bubbles: true }));
-    return true;
-  };
-
-  const fields = Array.from(
-    root.querySelectorAll('textarea, input[type="text"], input[type="email"], [contenteditable="true"]')
-  );
-
-  if (typeof index === 'number' && fields[index] && setValue(fields[index])) {
-    return { ok: true, method: 'index' };
-  }
-
-  for (const field of fields) {
-    const aria = field.getAttribute('aria-label') || '';
-    const placeholder = field.getAttribute('placeholder') || '';
-    if (aria.includes(labelText) || placeholder.includes(labelText)) {
-      if (setValue(field)) return { ok: true, method: 'aria' };
-    }
-  }
-
-  const labels = Array.from(root.querySelectorAll('label, span, div'));
-  for (const label of labels) {
-    const text = (label.innerText || label.textContent || '').trim();
-    if (text !== labelText) continue;
-    let container = label.parentElement;
-    for (let depth = 0; depth < 4 && container; depth += 1) {
-      const field = container.querySelector(
-        'textarea, input[type="text"], input[type="email"], [contenteditable="true"]'
-      );
-      if (field && setValue(field)) {
-        return { ok: true, method: 'label' };
-      }
-      container = container.parentElement;
-    }
-  }
-
-  return { ok: false, reason: `field not found for ${labelText}`, fieldCount: fields.length };
-}
-"""
+def paste_into_field(page: Page, field, text: str) -> None:
+    """Paste text via clipboard — matches manual copy/paste and enables Google's validation."""
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    page.evaluate(
+        """async (value) => {
+            await navigator.clipboard.writeText(value);
+        }""",
+        text,
+    )
+    field.click(timeout=5000)
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Control+V")
+    page.wait_for_timeout(800)
 
 
 def fill_labeled_field(page: Page, *, label: str, value: str, index: int | None = None) -> None:
@@ -375,48 +327,13 @@ def fill_labeled_field(page: Page, *, label: str, value: str, index: int | None 
 
     dialog = get_add_members_dialog(page)
     dialog.wait_for(state="visible", timeout=10000)
-
-    result = page.evaluate(FILL_FIELD_JS, {"labelText": label, "value": value, "index": index})
-    if result.get("ok"):
-        page.wait_for_timeout(500)
-        return
-
-    playwright_candidates = [
-        dialog.get_by_role("textbox", name=re.compile(re.escape(label), re.I)),
-        dialog.get_by_label(re.compile(re.escape(label), re.I)),
-    ]
-    if index is not None:
-        playwright_candidates.append(dialog.locator("textarea").nth(index))
-
-    for candidate in playwright_candidates:
-        try:
-            if candidate.count() == 0:
-                continue
-            target = candidate.first
-            target.click(timeout=3000)
-            target.fill(value)
-            page.wait_for_timeout(500)
-            return
-        except PlaywrightTimeoutError:
-            continue
-
-    raise RuntimeError(
-        f"Could not find the '{label}' field in the Add members dialog "
-        f"(fields detected: {result.get('fieldCount', 'unknown')})."
-    )
+    field = get_dialog_field(page, label=label, index=index)
+    paste_into_field(page, field, value)
 
 
 def fill_member_emails(page: Page, emails: list[str]) -> None:
     email_blob = "\n".join(emails)
-    try:
-        fill_labeled_field(page, label="Group members", value=email_blob, index=0)
-    except RuntimeError:
-        dialog = get_add_members_dialog(page)
-        textarea = dialog.locator("textarea").first
-        textarea.click(timeout=5000)
-        textarea.press("Control+a")
-        textarea.type(email_blob, delay=20)
-        page.wait_for_timeout(500)
+    fill_labeled_field(page, label="Group members", value=email_blob, index=0)
 
 
 def fill_welcome_message(page: Page, welcome_message: str) -> None:
@@ -440,11 +357,11 @@ def set_direct_add_members(page: Page, enabled: bool) -> None:
 def wait_for_submit_enabled(page: Page) -> None:
     dialog = get_add_members_dialog(page)
     submit = dialog.get_by_role("button", name=re.compile(r"^Add members$", re.I))
-    deadline = time.time() + 15
+    deadline = time.time() + 20
     while time.time() < deadline:
         if submit.count() > 0 and submit.last.is_enabled():
             return
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(400)
     raise RuntimeError("Add members button stayed disabled after filling emails.")
 
 
