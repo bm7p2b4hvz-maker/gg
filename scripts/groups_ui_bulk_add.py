@@ -162,53 +162,148 @@ def wait_for_login(page: Page, members_url: str, timeout_seconds: int) -> None:
 
 
 def open_add_members_dialog(page: Page) -> None:
-    add_button = page.get_by_role("button", name=re.compile(r"^Add members$", re.I))
-    add_button.first.click(timeout=15000)
-    page.get_by_role("dialog").wait_for(timeout=15000)
+    page.get_by_role("button", name=re.compile(r"^Add members$", re.I)).first.click(timeout=15000)
+    get_add_members_dialog(page).wait_for(state="visible", timeout=15000)
+    page.get_by_text("Group members", exact=False).first.wait_for(timeout=15000)
+    page.wait_for_timeout(500)
 
 
-def fill_member_emails(page: Page, emails: list[str]) -> None:
-    email_blob = "\n".join(emails)
-    dialog = page.get_by_role("dialog")
-
+def get_add_members_dialog(page: Page):
+    """Locate the Add members overlay (Google uses varying dialog markup)."""
     candidates = [
-        dialog.get_by_label(re.compile(r"Group members|Members|Email", re.I)),
-        dialog.locator('textarea, input[type="text"], input[type="email"]').first,
-        dialog.locator('[contenteditable="true"]').first,
+        page.get_by_role("dialog").filter(has_text="Group members"),
+        page.locator('[role="dialog"]').filter(has_text="Group members"),
+        page.locator("div").filter(has_text=re.compile(r"^Add members$")).filter(
+            has_text="Group members"
+        ),
     ]
-
-    filled = False
     for candidate in candidates:
+        if candidate.count() > 0:
+            return candidate.first
+    raise RuntimeError("Add members dialog is not open.")
+
+
+FILL_FIELD_JS = """
+({ labelText, value, index }) => {
+  const root =
+    document.querySelector('[role="dialog"]') ||
+    Array.from(document.querySelectorAll('div')).find((el) => {
+      const text = el.innerText || '';
+      return text.includes('Group members') && text.includes('Welcome message');
+    });
+  if (!root) return { ok: false, reason: 'dialog not found' };
+
+  const setValue = (field) => {
+    field.focus();
+    if (field.tagName === 'TEXTAREA' || field.tagName === 'INPUT') {
+      field.value = value;
+    } else if (field.isContentEditable) {
+      field.textContent = value;
+    } else {
+      return false;
+    }
+    field.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+    field.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  };
+
+  const fields = Array.from(
+    root.querySelectorAll('textarea, input[type="text"], input[type="email"], [contenteditable="true"]')
+  );
+
+  if (typeof index === 'number' && fields[index] && setValue(fields[index])) {
+    return { ok: true, method: 'index' };
+  }
+
+  for (const field of fields) {
+    const aria = field.getAttribute('aria-label') || '';
+    const placeholder = field.getAttribute('placeholder') || '';
+    if (aria.includes(labelText) || placeholder.includes(labelText)) {
+      if (setValue(field)) return { ok: true, method: 'aria' };
+    }
+  }
+
+  const labels = Array.from(root.querySelectorAll('label, span, div'));
+  for (const label of labels) {
+    const text = (label.innerText || label.textContent || '').trim();
+    if (text !== labelText) continue;
+    let container = label.parentElement;
+    for (let depth = 0; depth < 4 && container; depth += 1) {
+      const field = container.querySelector(
+        'textarea, input[type="text"], input[type="email"], [contenteditable="true"]'
+      );
+      if (field && setValue(field)) {
+        return { ok: true, method: 'label' };
+      }
+      container = container.parentElement;
+    }
+  }
+
+  return { ok: false, reason: `field not found for ${labelText}`, fieldCount: fields.length };
+}
+"""
+
+
+def fill_labeled_field(page: Page, *, label: str, value: str, index: int | None = None) -> None:
+    if not value:
+        return
+
+    dialog = get_add_members_dialog(page)
+    dialog.wait_for(state="visible", timeout=10000)
+
+    result = page.evaluate(FILL_FIELD_JS, {"labelText": label, "value": value, "index": index})
+    if result.get("ok"):
+        page.wait_for_timeout(500)
+        return
+
+    playwright_candidates = [
+        dialog.get_by_role("textbox", name=re.compile(re.escape(label), re.I)),
+        dialog.get_by_label(re.compile(re.escape(label), re.I)),
+    ]
+    if index is not None:
+        playwright_candidates.append(dialog.locator("textarea").nth(index))
+
+    for candidate in playwright_candidates:
         try:
             if candidate.count() == 0:
                 continue
             target = candidate.first
             target.click(timeout=3000)
-            target.fill(email_blob)
-            filled = True
-            break
+            target.fill(value)
+            page.wait_for_timeout(500)
+            return
         except PlaywrightTimeoutError:
             continue
 
-    if not filled:
-        raise RuntimeError("Could not find the member email input in the Add members dialog.")
+    raise RuntimeError(
+        f"Could not find the '{label}' field in the Add members dialog "
+        f"(fields detected: {result.get('fieldCount', 'unknown')})."
+    )
+
+
+def fill_member_emails(page: Page, emails: list[str]) -> None:
+    email_blob = "\n".join(emails)
+    try:
+        fill_labeled_field(page, label="Group members", value=email_blob, index=0)
+    except RuntimeError:
+        dialog = get_add_members_dialog(page)
+        textarea = dialog.locator("textarea").first
+        textarea.click(timeout=5000)
+        textarea.press("Control+a")
+        textarea.type(email_blob, delay=20)
+        page.wait_for_timeout(500)
 
 
 def fill_welcome_message(page: Page, welcome_message: str) -> None:
-    if not welcome_message:
-        return
-    dialog = page.get_by_role("dialog")
-    welcome_field = dialog.get_by_label(re.compile(r"Welcome message|Message", re.I))
-    if welcome_field.count() == 0:
-        welcome_field = dialog.locator("textarea").nth(1)
-    welcome_field.first.fill(welcome_message)
+    fill_labeled_field(page, label="Welcome message", value=welcome_message, index=3)
 
 
 def set_direct_add_members(page: Page, enabled: bool) -> None:
-    dialog = page.get_by_role("dialog")
+    dialog = get_add_members_dialog(page)
     toggle = dialog.get_by_role(
         "checkbox",
-        name=re.compile(r"Directly add members|Add members directly", re.I),
+        name=re.compile(r"Directly add members", re.I),
     )
     if toggle.count() == 0:
         return
@@ -216,6 +311,17 @@ def set_direct_add_members(page: Page, enabled: bool) -> None:
     checked = checkbox.is_checked()
     if checked != enabled:
         checkbox.click()
+
+
+def wait_for_submit_enabled(page: Page) -> None:
+    dialog = get_add_members_dialog(page)
+    submit = dialog.get_by_role("button", name=re.compile(r"^Add members$", re.I))
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if submit.count() > 0 and submit.last.is_enabled():
+            return
+        page.wait_for_timeout(300)
+    raise RuntimeError("Add members button stayed disabled after filling emails.")
 
 
 def extract_captcha_metadata(page: Page) -> dict:
@@ -244,20 +350,25 @@ def solve_and_inject_captcha(page: Page, capmonster: CapMonsterClient) -> None:
 
 
 def submit_add_members(page: Page) -> None:
-    dialog = page.get_by_role("dialog")
-    submit = dialog.get_by_role("button", name=re.compile(r"^Add members$|^Send$|^Done$", re.I))
+    dialog = get_add_members_dialog(page)
+    wait_for_submit_enabled(page)
+    submit = dialog.get_by_role("button", name=re.compile(r"^Add members$", re.I))
     submit.last.click(timeout=10000)
     page.wait_for_timeout(2000)
 
 
 def wait_for_submission_result(page: Page, timeout_ms: int = 30000) -> str:
-    dialog = page.get_by_role("dialog")
     deadline = time.time() + (timeout_ms / 1000)
     while time.time() < deadline:
-        if dialog.count() == 0 or not dialog.first.is_visible():
+        try:
+            dialog = get_add_members_dialog(page)
+            if not dialog.is_visible():
+                return "submitted"
+            content = dialog.inner_text().lower()
+        except RuntimeError:
             return "submitted"
-        content = dialog.first.inner_text().lower()
-        if "captcha" in content or "robot" in content:
+
+        if "captcha" in content or "robot" in content or "recaptcha" in content:
             return "captcha_required"
         if "added" in content or "invited" in content or "sent" in content:
             return "submitted"
@@ -329,7 +440,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--direct-add",
         action="store_true",
-        help="Enable 'Directly add members' so users are added without accepting an invite",
+        default=None,
+        help="Enable 'Directly add members' (default: on, use --no-direct-add to disable)",
+    )
+    parser.add_argument(
+        "--no-direct-add",
+        action="store_true",
+        help="Send invites instead of directly adding members",
     )
     parser.add_argument("--results", type=Path, default=Path("ui-results.csv"))
     parser.add_argument("--dry-run", action="store_true")
@@ -347,6 +464,12 @@ def main() -> int:
     capmonster_key = os.environ.get("CAPMONSTER_API_KEY", "").strip()
     capmonster = CapMonsterClient(capmonster_key) if capmonster_key else None
     welcome_message = args.welcome_message or os.environ.get("WELCOME_MESSAGE", "")
+    if args.no_direct_add:
+        direct_add = False
+    elif args.direct_add:
+        direct_add = True
+    else:
+        direct_add = os.environ.get("DIRECT_ADD_MEMBERS", "true").lower() in {"1", "true", "yes"}
 
     with sync_playwright() as playwright:
         context = playwright.chromium.launch_persistent_context(
@@ -384,7 +507,7 @@ def main() -> int:
                 page,
                 emails=batch,
                 welcome_message=welcome_message,
-                direct_add=args.direct_add,
+                direct_add=direct_add,
                 capmonster=capmonster,
                 dry_run=args.dry_run,
             )
