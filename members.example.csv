@@ -1,0 +1,4 @@
+email,group,role
+alice@yourdomain.com,team@yourdomain.com,MEMBER
+bob@yourdomain.com,team@yourdomain.com,MEMBER
+carol@yourdomain.com,leads@yourdomain.com,MANAGER
