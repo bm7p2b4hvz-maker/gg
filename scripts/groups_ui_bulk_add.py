@@ -442,13 +442,53 @@ def field_contains_text(page: Page, label: str, text: str) -> bool:
     return first_line in current or current in text
 
 
+DIALOG_HAS_EMAILS_JS = """
+(emails) => {
+  const dialog =
+    document.querySelector('[data-gg-dialog="add-members"]') ||
+    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
+      const text = el.innerText || '';
+      return text.includes('Group members') && text.includes('Welcome message');
+    });
+  if (!dialog) return { open: false, found: [] };
+  const body = dialog.innerText || '';
+  const found = emails.filter((email) => body.includes(email));
+  return { open: true, found, count: found.length };
+}
+"""
+
+
+def members_visible_in_dialog(page: Page, text: str) -> bool:
+    if not dialog_is_visible(page):
+        return False
+    emails = [line.strip() for line in text.splitlines() if line.strip()]
+    if not emails:
+        return False
+    result = page.evaluate(DIALOG_HAS_EMAILS_JS, emails)
+    return bool(result.get("open")) and result.get("count", 0) >= 1
+
+
+def paste_accepted(page: Page, *, label: str, text: str) -> bool:
+    if label == "Group members":
+        return members_visible_in_dialog(page, text)
+    return field_contains_text(page, label, text)
+
+
+def commit_member_input(page: Page) -> None:
+    """Blur the members field so Google converts pasted text into email chips."""
+    page.keyboard.press("Tab")
+    page.wait_for_timeout(1200)
+
+
 def paste_via_simulated_event(page: Page, *, label: str, text: str) -> bool:
     result = page.evaluate(SIMULATE_PASTE_JS, {"labelText": label, "text": text})
     page.wait_for_timeout(500)
-    return bool(result.get("ok")) and field_contains_text(page, label, text)
+    if label == "Group members":
+        commit_member_input(page)
+    return paste_accepted(page, label=label, text=text)
 
 
-def paste_via_system_clipboard(page: Page, field, text: str) -> bool:
+def paste_via_system_clipboard(page: Page, field, text: str, *, label: str) -> bool:
     origin = _clipboard_origin(page)
     page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
 
@@ -478,8 +518,12 @@ def paste_via_system_clipboard(page: Page, field, text: str) -> bool:
     )
     page.keyboard.press("Control+A")
     page.keyboard.press("Control+V")
-    page.wait_for_timeout(800)
-    return True
+    page.wait_for_timeout(500)
+    if label == "Group members":
+        commit_member_input(page)
+    else:
+        page.wait_for_timeout(500)
+    return paste_accepted(page, label=label, text=text)
 
 
 def paste_via_label_tab(page: Page, *, label: str, text: str) -> bool:
@@ -502,12 +546,20 @@ def paste_via_label_tab(page: Page, *, label: str, text: str) -> bool:
     page.wait_for_timeout(200)
     page.keyboard.press("Control+A")
     page.keyboard.press("Control+V")
-    page.wait_for_timeout(800)
-    return field_contains_text(page, label, text)
+    page.wait_for_timeout(500)
+    if label == "Group members":
+        commit_member_input(page)
+    return paste_accepted(page, label=label, text=text)
 
 
 def paste_into_field(page: Page, *, label: str, text: str, index: int | None = None) -> None:
     """Paste into a dialog field using the same strategies as manual copy/paste."""
+    if label == "Group members" and members_visible_in_dialog(page, text):
+        return
+
+    if not dialog_is_visible(page):
+        raise RuntimeError("Add members dialog closed before paste could complete.")
+
     mark_result = mark_dialog_field(page, label=label, index=index)
     if not mark_result.get("ok"):
         raise RuntimeError(
@@ -516,21 +568,35 @@ def paste_into_field(page: Page, *, label: str, text: str, index: int | None = N
         )
 
     field = get_marked_field(page, label)
-    strategies = [
-        lambda: paste_via_simulated_event(page, label=label, text=text),
-        lambda: paste_via_system_clipboard(page, field, text) and field_contains_text(page, label, text),
-        lambda: paste_via_label_tab(page, label=label, text=text),
-    ]
+
+    if label == "Group members":
+        strategies = [
+            lambda: paste_via_system_clipboard(page, field, text, label=label),
+            lambda: paste_via_simulated_event(page, label=label, text=text),
+            lambda: paste_via_label_tab(page, label=label, text=text),
+        ]
+    else:
+        strategies = [
+            lambda: paste_via_simulated_event(page, label=label, text=text),
+            lambda: paste_via_system_clipboard(page, field, text, label=label),
+            lambda: paste_via_label_tab(page, label=label, text=text),
+        ]
 
     for strategy in strategies:
         try:
+            if not dialog_is_visible(page):
+                if label == "Group members" and members_visible_in_dialog(page, text):
+                    return
+                raise RuntimeError("Add members dialog closed during paste.")
+
             if strategy():
-                dialog = get_add_members_dialog(page)
-                dialog.get_by_text("Add members", exact=True).first.click(timeout=2000)
                 page.wait_for_timeout(400)
                 return
         except PlaywrightTimeoutError:
             continue
+
+    if label == "Group members" and members_visible_in_dialog(page, text):
+        return
 
     preview = read_marked_field(page, label)
     raise RuntimeError(
@@ -548,7 +614,17 @@ def fill_labeled_field(page: Page, *, label: str, value: str, index: int | None 
 
 def fill_member_emails(page: Page, emails: list[str]) -> None:
     email_blob = "\n".join(emails)
-    fill_labeled_field(page, label="Group members", value=email_blob, index=0)
+    get_add_members_dialog(page).wait_for(state="visible", timeout=10000)
+
+    if members_visible_in_dialog(page, email_blob):
+        return
+
+    paste_into_field(page, label="Group members", text=email_blob, index=0)
+
+    if not members_visible_in_dialog(page, email_blob):
+        raise RuntimeError(
+            f"Email chip not visible after paste. Expected one of: {emails}"
+        )
 
 
 SUBMIT_READY_JS = """
@@ -729,6 +805,10 @@ def process_batch(
         open_add_members_dialog(page)
         print("  Filling member emails...")
         fill_member_emails(page, emails)
+
+        if not dialog_is_visible(page):
+            raise RuntimeError("Add members dialog closed after filling emails.")
+
         print("  Filling welcome message...")
         fill_welcome_message(page, welcome_message)
         print("  Setting direct-add option...")
