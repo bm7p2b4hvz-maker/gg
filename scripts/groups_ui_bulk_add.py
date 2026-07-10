@@ -551,8 +551,68 @@ def fill_member_emails(page: Page, emails: list[str]) -> None:
     fill_labeled_field(page, label="Group members", value=email_blob, index=0)
 
 
+SUBMIT_READY_JS = """
+() => {
+  const dialog =
+    document.querySelector('[data-gg-dialog="add-members"]') ||
+    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
+      const text = el.innerText || '';
+      return text.includes('Group members') && text.includes('Welcome message');
+    });
+  if (!dialog) return { ready: false, reason: 'no dialog' };
+
+  const hasEmail = dialog.innerText.includes('@');
+  const buttons = Array.from(dialog.querySelectorAll('button, [role="button"]')).filter((btn) => {
+    const label = (btn.innerText || btn.textContent || '').trim();
+    return label === 'Add members';
+  });
+  const submit = buttons[buttons.length - 1];
+  if (!submit) return { ready: false, reason: 'no submit button', hasEmail };
+
+  const ariaDisabled = submit.getAttribute('aria-disabled');
+  const disabled = submit.disabled || ariaDisabled === 'true';
+  const style = window.getComputedStyle(submit);
+  const visible = style.display !== 'none' && style.visibility !== 'hidden';
+  return {
+    ready: hasEmail && visible && !disabled,
+    hasEmail,
+    disabled,
+    visible,
+    buttonCount: buttons.length,
+  };
+}
+"""
+
+CLICK_SUBMIT_JS = """
+() => {
+  const dialog =
+    document.querySelector('[data-gg-dialog="add-members"]') ||
+    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
+      const text = el.innerText || '';
+      return text.includes('Group members') && text.includes('Welcome message');
+    });
+  if (!dialog) return false;
+
+  const buttons = Array.from(dialog.querySelectorAll('button, [role="button"]')).filter((btn) => {
+    const label = (btn.innerText || btn.textContent || '').trim();
+    return label === 'Add members';
+  });
+  const submit = buttons[buttons.length - 1];
+  if (!submit) return false;
+  submit.scrollIntoView({ block: 'center' });
+  submit.click();
+  return true;
+}
+"""
+
+
 def fill_welcome_message(page: Page, welcome_message: str) -> None:
-    fill_labeled_field(page, label="Welcome message", value=welcome_message, index=3)
+    if not welcome_message:
+        return
+    try:
+        fill_labeled_field(page, label="Welcome message", value=welcome_message, index=3)
+    except RuntimeError as error:
+        print(f"Warning: could not fill welcome message: {error}", file=sys.stderr)
 
 
 def set_direct_add_members(page: Page, enabled: bool) -> None:
@@ -564,20 +624,40 @@ def set_direct_add_members(page: Page, enabled: bool) -> None:
     if toggle.count() == 0:
         return
     checkbox = toggle.first
-    checked = checkbox.is_checked()
-    if checked != enabled:
-        checkbox.click()
+    try:
+        checked = checkbox.is_checked()
+        if checked != enabled:
+            checkbox.click()
+    except PlaywrightTimeoutError:
+        return
 
 
-def wait_for_submit_enabled(page: Page) -> None:
-    dialog = get_add_members_dialog(page)
-    submit = dialog.get_by_role("button", name=re.compile(r"^Add members$", re.I))
+def wait_for_submit_ready(page: Page) -> None:
     deadline = time.time() + 20
     while time.time() < deadline:
-        if submit.count() > 0 and submit.last.is_enabled():
+        state = page.evaluate(SUBMIT_READY_JS)
+        if state.get("ready"):
+            return
+        if state.get("hasEmail") and state.get("buttonCount", 0) > 0:
+            # Google Material buttons are often clickable before Playwright reports enabled.
             return
         page.wait_for_timeout(400)
-    raise RuntimeError("Add members button stayed disabled after filling emails.")
+    raise RuntimeError(
+        "Add members button not ready after filling emails: "
+        f"{page.evaluate(SUBMIT_READY_JS)}"
+    )
+
+
+def click_dialog_submit_button(page: Page) -> None:
+    wait_for_submit_ready(page)
+    if page.evaluate(CLICK_SUBMIT_JS):
+        page.wait_for_timeout(2000)
+        return
+
+    dialog = get_add_members_dialog(page)
+    footer = dialog.locator("button").filter(has_text=re.compile(r"^Add members$", re.I)).last
+    footer.click(timeout=10000, force=True)
+    page.wait_for_timeout(2000)
 
 
 def extract_captcha_metadata(page: Page) -> dict:
@@ -606,16 +686,15 @@ def solve_and_inject_captcha(page: Page, capmonster: CapMonsterClient) -> None:
 
 
 def submit_add_members(page: Page) -> None:
-    dialog = get_add_members_dialog(page)
-    wait_for_submit_enabled(page)
-    submit = dialog.get_by_role("button", name=re.compile(r"^Add members$", re.I))
-    submit.last.click(timeout=10000)
-    page.wait_for_timeout(2000)
+    click_dialog_submit_button(page)
 
 
-def wait_for_submission_result(page: Page, timeout_ms: int = 30000) -> str:
+def wait_for_submission_result(page: Page, timeout_ms: int = 45000) -> str:
     deadline = time.time() + (timeout_ms / 1000)
     while time.time() < deadline:
+        if page.locator('iframe[src*="recaptcha"]').count() > 0:
+            return "captcha_required"
+
         if not dialog_is_visible(page):
             return "submitted"
 
@@ -648,14 +727,19 @@ def process_batch(
 
     try:
         open_add_members_dialog(page)
+        print("  Filling member emails...")
         fill_member_emails(page, emails)
+        print("  Filling welcome message...")
         fill_welcome_message(page, welcome_message)
+        print("  Setting direct-add option...")
         set_direct_add_members(page, direct_add)
-
+        print("  Clicking Add members...")
         submit_add_members(page)
+        print("  Waiting for result...")
         result = wait_for_submission_result(page)
 
         if result == "captcha_required":
+            print("  Solving captcha...")
             if not capmonster:
                 return BatchResult(emails, "error", "Captcha appeared but CAPMONSTER_API_KEY is not set")
             solve_and_inject_captcha(page, capmonster)
