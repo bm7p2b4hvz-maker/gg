@@ -289,46 +289,261 @@ def get_add_members_dialog(page: Page):
     raise RuntimeError("Add members dialog is not open.")
 
 
-def get_dialog_field(page: Page, *, label: str, index: int | None = None):
-    dialog = get_add_members_dialog(page)
-    candidates = []
-    if index is not None:
-        candidates.append(dialog.locator("textarea").nth(index))
-    candidates.extend(
-        [
-            dialog.get_by_role("textbox", name=re.compile(re.escape(label), re.I)),
-            dialog.get_by_label(re.compile(re.escape(label), re.I)),
-        ]
+MARK_FIELD_JS = """
+({ labelText, index }) => {
+  document.querySelectorAll('[data-gg-field]').forEach((el) => {
+    el.removeAttribute('data-gg-field');
+  });
+
+  const root =
+    document.querySelector('[data-gg-dialog="add-members"]') ||
+    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
+      const text = el.innerText || '';
+      return text.includes('Group members') && text.includes('Welcome message');
+    });
+
+  if (!root) return { ok: false, reason: 'dialog not found' };
+
+  const editables = Array.from(
+    root.querySelectorAll(
+      'textarea, input:not([type="hidden"]):not([type="checkbox"]), [contenteditable="true"], [role="textbox"]'
     )
-    for candidate in candidates:
-        if candidate.count() > 0:
-            return candidate.first
-    raise RuntimeError(f"Could not find the '{label}' field in the Add members dialog.")
+  ).filter((el) => {
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  });
+
+  const mark = (field) => {
+    field.setAttribute('data-gg-field', labelText);
+    return {
+      ok: true,
+      tag: field.tagName,
+      count: editables.length,
+      aria: field.getAttribute('aria-label') || '',
+    };
+  };
+
+  for (const node of root.querySelectorAll('*')) {
+    const text = (node.innerText || node.textContent || '').trim();
+    if (text !== labelText) continue;
+    let parent = node.parentElement;
+    for (let depth = 0; depth < 8 && parent; depth += 1) {
+      const field = parent.querySelector(
+        'textarea, input:not([type="hidden"]):not([type="checkbox"]), [contenteditable="true"], [role="textbox"]'
+      );
+      if (field && editables.includes(field)) {
+        return mark(field);
+      }
+      parent = parent.parentElement;
+    }
+  }
+
+  for (const field of editables) {
+    const aria = field.getAttribute('aria-label') || '';
+    const placeholder = field.getAttribute('placeholder') || '';
+    if (aria.includes(labelText) || placeholder.includes(labelText)) {
+      return mark(field);
+    }
+  }
+
+  if (typeof index === 'number' && editables[index]) {
+    return mark(editables[index]);
+  }
+
+  return { ok: false, reason: 'field not found', count: editables.length };
+}
+"""
+
+SIMULATE_PASTE_JS = """
+({ labelText, text }) => {
+  const field = document.querySelector(`[data-gg-field="${labelText}"]`);
+  if (!field) return { ok: false, reason: 'marked field missing' };
+
+  field.scrollIntoView({ block: 'center' });
+  field.focus();
+  field.click();
+
+  if (field.tagName === 'TEXTAREA' || field.tagName === 'INPUT') {
+    field.value = '';
+  } else if (field.isContentEditable) {
+    field.textContent = '';
+  }
+
+  const transfer = new DataTransfer();
+  transfer.setData('text/plain', text);
+  const pasteEvent = new ClipboardEvent('paste', {
+    bubbles: true,
+    cancelable: true,
+    clipboardData: transfer,
+  });
+  field.dispatchEvent(pasteEvent);
+
+  if (field.tagName === 'TEXTAREA' || field.tagName === 'INPUT') {
+    if (!field.value) field.value = text;
+  } else if (field.isContentEditable && !(field.textContent || '').trim()) {
+    field.textContent = text;
+  }
+
+  field.dispatchEvent(
+    new InputEvent('input', {
+      bubbles: true,
+      cancelable: true,
+      inputType: 'insertFromPaste',
+      data: text,
+    })
+  );
+  field.dispatchEvent(new Event('change', { bubbles: true }));
+  field.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+
+  const current = (field.value || field.textContent || field.innerText || '').trim();
+  return {
+    ok: current.length > 0,
+    length: current.length,
+    preview: current.slice(0, 60),
+  };
+}
+"""
+
+READ_FIELD_JS = """
+(labelText) => {
+  const field = document.querySelector(`[data-gg-field="${labelText}"]`);
+  if (!field) return '';
+  return (field.value || field.textContent || field.innerText || '').trim();
+}
+"""
 
 
-def paste_into_field(page: Page, field, text: str) -> None:
-    """Paste text via clipboard — matches manual copy/paste and enables Google's validation."""
-    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+def _clipboard_origin(page: Page) -> str:
+    match = re.match(r"(https?://[^/]+)", page.url)
+    return match.group(1) if match else "https://groups.google.com"
+
+
+def mark_dialog_field(page: Page, *, label: str, index: int | None = None) -> dict:
+    get_add_members_dialog(page)
+    return page.evaluate(MARK_FIELD_JS, {"labelText": label, "index": index})
+
+
+def get_marked_field(page: Page, label: str):
+    locator = page.locator(f'[data-gg-field="{label}"]')
+    if locator.count() == 0:
+        raise RuntimeError(f"Could not find the '{label}' field in the Add members dialog.")
+    return locator.first
+
+
+def read_marked_field(page: Page, label: str) -> str:
+    return page.evaluate(READ_FIELD_JS, label)
+
+
+def field_contains_text(page: Page, label: str, text: str) -> bool:
+    current = read_marked_field(page, label)
+    if not current:
+        return False
+    first_line = text.splitlines()[0].strip()
+    return first_line in current or current in text
+
+
+def paste_via_simulated_event(page: Page, *, label: str, text: str) -> bool:
+    result = page.evaluate(SIMULATE_PASTE_JS, {"labelText": label, "text": text})
+    page.wait_for_timeout(500)
+    return bool(result.get("ok")) and field_contains_text(page, label, text)
+
+
+def paste_via_system_clipboard(page: Page, field, text: str) -> bool:
+    origin = _clipboard_origin(page)
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+
+    wrote = page.evaluate(
+        """async (value) => {
+            try {
+              await navigator.clipboard.writeText(value);
+              return true;
+            } catch (error) {
+              return false;
+            }
+        }""",
+        text,
+    )
+    if not wrote:
+        return False
+
+    field.scroll_into_view_if_needed(timeout=5000)
+    field.click(timeout=5000)
+    field.evaluate(
+        """(el) => {
+            el.focus();
+            if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+              el.select();
+            }
+        }"""
+    )
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Control+V")
+    page.wait_for_timeout(800)
+    return True
+
+
+def paste_via_label_tab(page: Page, *, label: str, text: str) -> bool:
+    dialog = get_add_members_dialog(page)
+    origin = _clipboard_origin(page)
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
     page.evaluate(
         """async (value) => {
             await navigator.clipboard.writeText(value);
         }""",
         text,
     )
-    field.click(timeout=5000)
+
+    label_locator = dialog.get_by_text(label, exact=True)
+    if label_locator.count() == 0:
+        return False
+
+    label_locator.first.click(timeout=3000)
+    page.keyboard.press("Tab")
+    page.wait_for_timeout(200)
     page.keyboard.press("Control+A")
     page.keyboard.press("Control+V")
     page.wait_for_timeout(800)
+    return field_contains_text(page, label, text)
+
+
+def paste_into_field(page: Page, *, label: str, text: str, index: int | None = None) -> None:
+    """Paste into a dialog field using the same strategies as manual copy/paste."""
+    mark_result = mark_dialog_field(page, label=label, index=index)
+    if not mark_result.get("ok"):
+        raise RuntimeError(
+            f"Could not find the '{label}' field "
+            f"(editable fields in dialog: {mark_result.get('count', 'unknown')})."
+        )
+
+    field = get_marked_field(page, label)
+    strategies = [
+        lambda: paste_via_simulated_event(page, label=label, text=text),
+        lambda: paste_via_system_clipboard(page, field, text) and field_contains_text(page, label, text),
+        lambda: paste_via_label_tab(page, label=label, text=text),
+    ]
+
+    for strategy in strategies:
+        try:
+            if strategy():
+                dialog = get_add_members_dialog(page)
+                dialog.get_by_text("Add members", exact=True).first.click(timeout=2000)
+                page.wait_for_timeout(400)
+                return
+        except PlaywrightTimeoutError:
+            continue
+
+    preview = read_marked_field(page, label)
+    raise RuntimeError(
+        f"Paste into '{label}' failed. Field content after attempts: {preview!r}"
+    )
 
 
 def fill_labeled_field(page: Page, *, label: str, value: str, index: int | None = None) -> None:
     if not value:
         return
 
-    dialog = get_add_members_dialog(page)
-    dialog.wait_for(state="visible", timeout=10000)
-    field = get_dialog_field(page, label=label, index=index)
-    paste_into_field(page, field, value)
+    get_add_members_dialog(page).wait_for(state="visible", timeout=10000)
+    paste_into_field(page, label=label, text=value, index=index)
 
 
 def fill_member_emails(page: Page, emails: list[str]) -> None:
@@ -426,6 +641,7 @@ def process_batch(
     direct_add: bool,
     capmonster: CapMonsterClient | None,
     dry_run: bool,
+    debug_screenshot: Path | None = None,
 ) -> BatchResult:
     if dry_run:
         return BatchResult(emails, "dry_run", f"Would add {len(emails)} member(s)")
@@ -453,6 +669,8 @@ def process_batch(
         close_add_members_dialog_if_open(page)
         return BatchResult(emails, "added", "Members submitted through Google Groups UI")
     except (CapMonsterError, PlaywrightTimeoutError, RuntimeError) as error:
+        if debug_screenshot:
+            page.screenshot(path=str(debug_screenshot), full_page=True)
         close_add_members_dialog_if_open(page)
         return BatchResult(emails, "error", str(error))
 
@@ -495,6 +713,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--results", type=Path, default=Path("ui-results.csv"))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--debug-screenshot",
+        type=Path,
+        default=None,
+        help="Save a screenshot when a batch fails",
+    )
     return parser.parse_args()
 
 
@@ -555,6 +779,7 @@ def main() -> int:
                 direct_add=direct_add,
                 capmonster=capmonster,
                 dry_run=args.dry_run,
+                debug_screenshot=args.debug_screenshot,
             )
             results.append(result)
             print(f"  {result.status}: {result.detail}")
