@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 config/.env
 results.csv
+ui-results.csv
+.browser-profile/
 *.json
 !apps-script/appsscript.json
