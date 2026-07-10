@@ -147,12 +147,13 @@ def chunk_emails(emails: list[str], batch_size: int) -> list[list[str]]:
 
 
 def wait_for_login(page: Page, members_url: str, timeout_seconds: int) -> None:
-    page.goto(members_url, wait_until="domcontentloaded")
+    page.goto(members_url, wait_until="networkidle", timeout=60000)
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
-        if "accounts.google.com" not in page.url and "Add members" in page.content():
-            return
-        if page.get_by_role("button", name=re.compile(r"Add members", re.I)).count() > 0:
+        if "accounts.google.com" in page.url:
+            page.wait_for_timeout(1000)
+            continue
+        if page.get_by_role("button", name=re.compile(r"^Add members$", re.I)).count() > 0:
             return
         page.wait_for_timeout(1000)
     raise SystemExit(
@@ -161,36 +162,159 @@ def wait_for_login(page: Page, members_url: str, timeout_seconds: int) -> None:
     )
 
 
-def open_add_members_dialog(page: Page) -> None:
-    page.get_by_role("button", name=re.compile(r"^Add members$", re.I)).first.click(timeout=15000)
-    get_add_members_dialog(page).wait_for(state="visible", timeout=15000)
-    page.get_by_text("Group members", exact=False).first.wait_for(timeout=15000)
+DIALOG_VISIBLE_JS = """
+() => {
+  const isVisible = (el) => {
+    const text = el.innerText || '';
+    if (!text.includes('Group members') || !text.includes('Welcome message')) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 200 && rect.height > 200;
+  };
+
+  const dialog = document.querySelector('[role="dialog"]');
+  if (dialog && isVisible(dialog)) return true;
+
+  for (const el of document.querySelectorAll('div')) {
+    if (isVisible(el)) return true;
+  }
+  return false;
+}
+"""
+
+MARK_DIALOG_JS = """
+() => {
+  document.querySelectorAll('[data-gg-dialog]').forEach((el) => {
+    el.removeAttribute('data-gg-dialog');
+  });
+
+  const isCandidate = (el) => {
+    const text = el.innerText || '';
+    if (!text.includes('Group members') || !text.includes('Welcome message')) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 200 && rect.height > 200;
+  };
+
+  let best = null;
+  let bestArea = Number.POSITIVE_INFINITY;
+  for (const el of document.querySelectorAll('[role="dialog"], div')) {
+    if (!isCandidate(el)) continue;
+    const rect = el.getBoundingClientRect();
+    const area = rect.width * rect.height;
+    if (area < bestArea) {
+      bestArea = area;
+      best = el;
+    }
+  }
+
+  if (!best) return false;
+  best.setAttribute('data-gg-dialog', 'add-members');
+  return true;
+}
+"""
+
+
+def dialog_is_visible(page: Page) -> bool:
+    return bool(page.evaluate(DIALOG_VISIBLE_JS))
+
+
+def wait_for_add_members_dialog(page: Page, timeout_ms: int = 20000) -> None:
+    deadline = time.time() + (timeout_ms / 1000)
+    while time.time() < deadline:
+        if dialog_is_visible(page):
+            page.wait_for_timeout(400)
+            return
+        page.wait_for_timeout(250)
+    raise RuntimeError("Add members dialog did not open after clicking the button.")
+
+
+def close_add_members_dialog_if_open(page: Page) -> None:
+    if not dialog_is_visible(page):
+        return
+    try:
+        dialog = get_add_members_dialog(page)
+        cancel = dialog.get_by_role("button", name=re.compile(r"^Cancel$", re.I))
+        if cancel.count() > 0 and cancel.first.is_visible():
+            cancel.first.click(timeout=3000)
+        else:
+            page.keyboard.press("Escape")
+    except RuntimeError:
+        page.keyboard.press("Escape")
     page.wait_for_timeout(500)
+
+
+def click_page_add_members_button(page: Page) -> None:
+    selectors = [
+        page.locator('[role="main"]').get_by_role("button", name=re.compile(r"^Add members$", re.I)),
+        page.get_by_role("button", name=re.compile(r"^Add members$", re.I)),
+    ]
+    for selector in selectors:
+        count = selector.count()
+        for index in range(count):
+            button = selector.nth(index)
+            try:
+                if button.is_visible() and button.is_enabled():
+                    button.click(timeout=5000)
+                    return
+            except PlaywrightTimeoutError:
+                continue
+    raise RuntimeError("Could not find the page-level Add members button.")
+
+
+def open_add_members_dialog(page: Page) -> None:
+    close_add_members_dialog_if_open(page)
+    page.wait_for_timeout(300)
+    click_page_add_members_button(page)
+    wait_for_add_members_dialog(page)
 
 
 def get_add_members_dialog(page: Page):
     """Locate the Add members overlay (Google uses varying dialog markup)."""
+    if page.evaluate(MARK_DIALOG_JS):
+        marked = page.locator('[data-gg-dialog="add-members"]')
+        if marked.count() > 0 and marked.first.is_visible():
+            return marked.first
+
     candidates = [
         page.get_by_role("dialog").filter(has_text="Group members"),
         page.locator('[role="dialog"]').filter(has_text="Group members"),
-        page.locator("div").filter(has_text=re.compile(r"^Add members$")).filter(
-            has_text="Group members"
-        ),
+        page.locator("div").filter(has_text="Group members").filter(has_text="Welcome message"),
     ]
     for candidate in candidates:
-        if candidate.count() > 0:
+        if candidate.count() > 0 and candidate.first.is_visible():
             return candidate.first
     raise RuntimeError("Add members dialog is not open.")
 
 
 FILL_FIELD_JS = """
 ({ labelText, value, index }) => {
-  const root =
-    document.querySelector('[role="dialog"]') ||
-    Array.from(document.querySelectorAll('div')).find((el) => {
-      const text = el.innerText || '';
-      return text.includes('Group members') && text.includes('Welcome message');
-    });
+  const isDialog = (el) => {
+    const text = el.innerText || '';
+    return text.includes('Group members') && text.includes('Welcome message');
+  };
+
+  let root =
+    document.querySelector('[data-gg-dialog="add-members"]') ||
+    document.querySelector('[role="dialog"]');
+
+  if (!root || !isDialog(root)) {
+    let best = null;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (const el of document.querySelectorAll('div, [role="dialog"]')) {
+      if (!isDialog(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 200 || rect.height < 200) continue;
+      const area = rect.width * rect.height;
+      if (area < bestArea) {
+        bestArea = area;
+        best = el;
+      }
+    }
+    root = best;
+  }
   if (!root) return { ok: false, reason: 'dialog not found' };
 
   const setValue = (field) => {
@@ -360,10 +484,11 @@ def submit_add_members(page: Page) -> None:
 def wait_for_submission_result(page: Page, timeout_ms: int = 30000) -> str:
     deadline = time.time() + (timeout_ms / 1000)
     while time.time() < deadline:
+        if not dialog_is_visible(page):
+            return "submitted"
+
         try:
             dialog = get_add_members_dialog(page)
-            if not dialog.is_visible():
-                return "submitted"
             content = dialog.inner_text().lower()
         except RuntimeError:
             return "submitted"
@@ -405,10 +530,13 @@ def process_batch(
             result = wait_for_submission_result(page)
 
         if result != "submitted":
+            close_add_members_dialog_if_open(page)
             return BatchResult(emails, "error", f"Submission ended with status: {result}")
 
+        close_add_members_dialog_if_open(page)
         return BatchResult(emails, "added", "Members submitted through Google Groups UI")
     except (CapMonsterError, PlaywrightTimeoutError, RuntimeError) as error:
+        close_add_members_dialog_if_open(page)
         return BatchResult(emails, "error", str(error))
 
 
