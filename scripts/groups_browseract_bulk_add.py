@@ -20,21 +20,19 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-CLICK_PAGE_ADD_MEMBERS_JS = """
+OPEN_PAGE_ADD_MEMBERS_JS = """
 () => {
-  const labels = ['Add members'];
-  const candidates = Array.from(document.querySelectorAll('button,[role="button"]'));
-  for (const label of labels) {
-    for (const btn of candidates) {
-      const text = (btn.innerText || btn.textContent || '').trim();
-      if (text !== label) continue;
-      const style = window.getComputedStyle(btn);
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
-      const rect = btn.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) continue;
-      btn.click();
-      return true;
-    }
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+  const candidates = Array.from(document.querySelectorAll('[aria-label], button, [role="button"]')).filter((el) => {
+    const label = (el.getAttribute('aria-label') || '').trim();
+    return label === 'Add members';
+  });
+  for (const element of candidates) {
+    if (dialogs.some((dialog) => dialog.contains(element))) continue;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    element.click();
+    return true;
   }
   return false;
 }
@@ -64,39 +62,41 @@ DIALOG_VISIBLE_JS = """
 MARK_DIALOG_JS = """
 () => {
   document.querySelectorAll('[data-gg-dialog]').forEach((el) => el.removeAttribute('data-gg-dialog'));
-  const isCandidate = (el) => {
-    const text = el.innerText || '';
-    if (!text.includes('Group members') || !text.includes('Welcome message')) return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 200 && rect.height > 200;
-  };
-  let best = null;
-  let bestArea = Number.POSITIVE_INFINITY;
-  for (const el of document.querySelectorAll('[role="dialog"], div')) {
-    if (!isCandidate(el)) continue;
-    const rect = el.getBoundingClientRect();
-    const area = rect.width * rect.height;
-    if (area < bestArea) {
-      bestArea = area;
-      best = el;
-    }
+  for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+    const text = dialog.innerText || '';
+    if (!text.includes('Group members') || !text.includes('Welcome message')) continue;
+    const rect = dialog.getBoundingClientRect();
+    if (rect.width <= 200 || rect.height <= 200) continue;
+    dialog.setAttribute('data-gg-dialog', 'add-members');
+    return true;
   }
-  if (!best) return false;
-  best.setAttribute('data-gg-dialog', 'add-members');
-  return true;
+  return false;
 }
+"""
+
+FIND_DIALOG_HELPER = """
+const findAddMembersDialog = () => {
+  const marked = document.querySelector('[data-gg-dialog="add-members"]');
+  if (marked) return marked;
+  for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+    const text = dialog.innerText || '';
+    if (text.includes('Group members') && text.includes('Welcome message')) return dialog;
+  }
+  return null;
+};
+const dialogButtons = (dialog, label) =>
+  Array.from(dialog.querySelectorAll('button, [role="button"]')).filter((btn) => {
+    const text = (btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '').trim();
+    return text === label;
+  });
 """
 
 MARK_FIELD_JS = """
 (arg) => {
+""" + FIND_DIALOG_HELPER + """
   const { labelText, index } = arg;
   document.querySelectorAll('[data-gg-field]').forEach((el) => el.removeAttribute('data-gg-field'));
-  const root =
-    document.querySelector('[data-gg-dialog="add-members"]') ||
-    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
-      const text = el.innerText || '';
-      return text.includes('Group members') && text.includes('Welcome message');
-    });
+  const root = findAddMembersDialog();
   if (!root) return { ok: false, reason: 'dialog not found' };
   const editables = Array.from(
     root.querySelectorAll(
@@ -158,12 +158,8 @@ PASTE_FIELD_JS = """
 
 MEMBERS_STATE_JS = """
 (emails) => {
-  const dialog =
-    document.querySelector('[data-gg-dialog="add-members"]') ||
-    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
-      const text = el.innerText || '';
-      return text.includes('Group members') && text.includes('Welcome message');
-    });
+""" + FIND_DIALOG_HELPER + """
+  const dialog = findAddMembersDialog();
   if (!dialog) return { open: false, committed: false };
   const field =
     dialog.querySelector('[data-gg-field="Group members"]') ||
@@ -190,9 +186,7 @@ MEMBERS_STATE_JS = """
   });
   const body = dialog.innerText || '';
   const foundInText = emails.filter((email) => body.includes(email));
-  const buttons = Array.from(dialog.querySelectorAll('button, [role="button"]')).filter((btn) => {
-    return (btn.innerText || btn.textContent || '').trim() === 'Add members';
-  });
+  const buttons = dialogButtons(dialog, 'Add members');
   const submit = buttons[buttons.length - 1];
   const submitEnabled = Boolean(submit && submit.getAttribute('aria-disabled') !== 'true' && !submit.disabled);
   const chipCount = Math.max(chipHints.length, removeButtons.length);
@@ -205,38 +199,26 @@ MEMBERS_STATE_JS = """
 
 SUBMIT_READY_JS = """
 () => {
-  const dialog =
-    document.querySelector('[data-gg-dialog="add-members"]') ||
-    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
-      const text = el.innerText || '';
-      return text.includes('Group members') && text.includes('Welcome message');
-    });
+""" + FIND_DIALOG_HELPER + """
+  const dialog = findAddMembersDialog();
   if (!dialog) return { ready: false, reason: 'no dialog' };
   const hasEmail = dialog.innerText.includes('@');
-  const buttons = Array.from(dialog.querySelectorAll('button, [role="button"]')).filter((btn) => {
-    return (btn.innerText || btn.textContent || '').trim() === 'Add members';
-  });
+  const buttons = dialogButtons(dialog, 'Add members');
   const submit = buttons[buttons.length - 1];
-  if (!submit) return { ready: false, reason: 'no submit button', hasEmail };
+  if (!submit) return { ready: false, reason: 'no submit button', hasEmail, buttonCount: buttons.length };
   const disabled = submit.disabled || submit.getAttribute('aria-disabled') === 'true';
   const style = window.getComputedStyle(submit);
   const visible = style.display !== 'none' && style.visibility !== 'hidden';
-  return { ready: hasEmail && visible && !disabled, hasEmail, disabled, visible };
+  return { ready: hasEmail && visible && !disabled, hasEmail, disabled, visible, buttonCount: buttons.length };
 }
 """
 
 CLICK_DIALOG_SUBMIT_JS = """
 () => {
-  const dialog =
-    document.querySelector('[data-gg-dialog="add-members"]') ||
-    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
-      const text = el.innerText || '';
-      return text.includes('Group members') && text.includes('Welcome message');
-    });
+""" + FIND_DIALOG_HELPER + """
+  const dialog = findAddMembersDialog();
   if (!dialog) return false;
-  const buttons = Array.from(dialog.querySelectorAll('button, [role="button"]')).filter((btn) => {
-    return (btn.innerText || btn.textContent || '').trim() === 'Add members';
-  });
+  const buttons = dialogButtons(dialog, 'Add members');
   const submit = buttons[buttons.length - 1];
   if (!submit) return false;
   submit.scrollIntoView({ block: 'center' });
@@ -247,13 +229,11 @@ CLICK_DIALOG_SUBMIT_JS = """
 
 CLOSE_DIALOG_JS = """
 () => {
-  if (!(() => {
-    const text = document.body.innerText || '';
-    return text.includes('Group members') && text.includes('Welcome message');
-  })()) return false;
-  const cancel = Array.from(document.querySelectorAll('button,[role="button"]')).find((btn) => {
-    return (btn.innerText || btn.textContent || '').trim() === 'Cancel';
-  });
+""" + FIND_DIALOG_HELPER + """
+  const dialog = findAddMembersDialog();
+  if (!dialog) return false;
+  const cancelButtons = dialogButtons(dialog, 'Cancel');
+  const cancel = cancelButtons[cancelButtons.length - 1];
   if (cancel) {
     cancel.click();
     return true;
@@ -264,12 +244,8 @@ CLOSE_DIALOG_JS = """
 
 SET_DIRECT_ADD_JS = """
 (enabled) => {
-  const dialog =
-    document.querySelector('[data-gg-dialog="add-members"]') ||
-    Array.from(document.querySelectorAll('[role="dialog"], div')).find((el) => {
-      const text = el.innerText || '';
-      return text.includes('Group members') && text.includes('Welcome message');
-    });
+""" + FIND_DIALOG_HELPER + """
+  const dialog = findAddMembersDialog();
   if (!dialog) return { ok: false, reason: 'no dialog' };
   const checkbox = dialog.querySelector('input[type="checkbox"]');
   if (!checkbox) return { ok: false, reason: 'checkbox not found' };
@@ -372,6 +348,27 @@ def chunk_emails(emails: list[str], batch_size: int) -> list[list[str]]:
     return [emails[i : i + batch_size] for i in range(0, len(emails), batch_size)]
 
 
+def session_is_active(session: BrowserActSession) -> bool:
+    listing = session.run_global("session", "list", check=False)
+    return f"session_name: {session.session_name}" in listing or f"session_name={session.session_name}" in listing
+
+
+def ensure_members_page(
+    session: BrowserActSession,
+    *,
+    browser_id: str,
+    members_url: str,
+    headed: bool,
+) -> None:
+    if session_is_active(session):
+        session.navigate(members_url)
+        return
+    open_args = ["browser", "open", browser_id, members_url]
+    if headed:
+        open_args.append("--headed")
+    session.run(*open_args)
+
+
 def page_has_add_members_button(session: BrowserActSession) -> bool:
     state = session.run("state")
     return bool(re.search(r"Add members", state, re.I))
@@ -402,132 +399,139 @@ def wait_for_add_members_dialog(session: BrowserActSession, timeout_seconds: flo
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
         if dialog_is_visible(session):
+            session.wait_stable()
             session.sleep(0.4)
             return
         session.sleep(0.25)
     raise BrowserActError("Add members dialog did not open.")
 
 
+def parse_state_output(state: str) -> list[dict[str, str | int]]:
+    elements: list[dict[str, str | int]] = []
+    pattern = re.compile(r"\[(\d+)\]<(.+?)(?:/>|>(.*))?$")
+    for line in state.splitlines():
+        match = pattern.search(line.strip())
+        if not match:
+            continue
+        tag_and_attrs = match.group(2).strip()
+        tag = tag_and_attrs.split(None, 1)[0]
+        attrs = tag_and_attrs[len(tag) :].strip()
+        elements.append({"index": int(match.group(1)), "tag": tag, "attrs": attrs})
+    return elements
+
+
+def find_index_by_aria_label(state: str, label: str, *, tag_hint: str = "") -> int | None:
+    for element in parse_state_output(state):
+        attrs = str(element["attrs"])
+        tag = str(element["tag"])
+        if f"aria-label={label}" not in attrs and f'aria-label="{label}"' not in attrs:
+            continue
+        if tag_hint and tag_hint not in tag:
+            continue
+        return int(element["index"])
+    return None
+
+
+def wait_for_field_index(session: BrowserActSession, label: str, timeout_seconds: float = 15) -> int:
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        state = session.run("state")
+        index = find_index_by_aria_label(state, label)
+        if index is not None:
+            return index
+        session.sleep(0.4)
+    raise BrowserActError(f"Could not find the {label} field in the dialog.")
+
+
+def find_dialog_footer_add_members_index(session: BrowserActSession) -> int:
+    state = session.run("state")
+    matches = []
+    for element in parse_state_output(state):
+        attrs = str(element["attrs"])
+        if "aria-label=Add members" in attrs:
+            matches.append(int(element["index"]))
+    if not matches:
+        raise BrowserActError("Could not find the dialog Add members button.")
+    return matches[-1]
+
+
 def open_add_members_dialog(session: BrowserActSession) -> None:
     session.eval_json(CLOSE_DIALOG_JS)
     session.sleep(0.3)
-    clicked = session.eval_json(CLICK_PAGE_ADD_MEMBERS_JS)
+    clicked = session.eval_json(OPEN_PAGE_ADD_MEMBERS_JS)
     if not clicked:
         raise BrowserActError("Could not find the page-level Add members button.")
     wait_for_add_members_dialog(session)
-    session.eval_json(MARK_DIALOG_JS)
-
-
-def get_members_state(session: BrowserActSession, emails: list[str]) -> dict:
-    if not dialog_is_visible(session):
-        return {"open": False, "committed": False}
-    return session.eval_json(MEMBERS_STATE_JS, emails)
-
-
-def members_committed(session: BrowserActSession, emails: list[str]) -> bool:
-    state = get_members_state(session, emails)
-    return bool(state.get("open")) and bool(state.get("committed"))
-
-
-def commit_member_input(session: BrowserActSession) -> None:
-    session.keys("Enter")
-    session.sleep(0.5)
-    session.keys("Tab")
-    session.sleep(0.8)
-
-
-def wait_for_members_committed(session: BrowserActSession, emails: list[str], timeout_seconds: float = 20) -> None:
-    deadline = time.time() + timeout_seconds
-    last_state: dict = {}
-    while time.time() < deadline:
-        last_state = get_members_state(session, emails)
-        if last_state.get("committed"):
-            return
-        if not last_state.get("open"):
-            raise BrowserActError("Add members dialog closed while waiting for email chips.")
-        if last_state.get("fieldValue"):
-            commit_member_input(session)
-        session.sleep(0.4)
-    raise BrowserActError(f"Member emails were pasted but never committed to chips: {last_state}")
-
-
-def paste_into_field(session: BrowserActSession, *, label: str, text: str, index: int | None = None) -> None:
-    session.eval_json(MARK_DIALOG_JS)
-    mark_result = session.eval_json(MARK_FIELD_JS, {"labelText": label, "index": index})
-    if not mark_result.get("ok"):
-        raise BrowserActError(
-            f"Could not find the '{label}' field "
-            f"(editable fields in dialog: {mark_result.get('count', 'unknown')})."
-        )
-    paste_result = session.eval_json(PASTE_FIELD_JS, {"labelText": label, "text": text})
-    if not paste_result.get("ok"):
-        raise BrowserActError(f"Paste into '{label}' failed: {paste_result}")
-    if label == "Group members":
-        commit_member_input(session)
 
 
 def fill_member_emails(session: BrowserActSession, emails: list[str]) -> None:
-    email_blob = "\n".join(emails)
-    if members_committed(session, emails):
-        return
-    paste_into_field(session, label="Group members", text=email_blob, index=0)
-    wait_for_members_committed(session, emails)
+    session.wait_stable()
+    members_index = wait_for_field_index(session, "Group members")
 
+    for email in emails:
+        session.run("input", str(members_index), email)
+        session.keys("Enter")
+        session.sleep(0.6)
 
-def wait_for_submit_ready(session: BrowserActSession, timeout_seconds: float = 25) -> None:
-    deadline = time.time() + timeout_seconds
-    last_state: dict = {}
-    while time.time() < deadline:
-        last_state = session.eval_json(SUBMIT_READY_JS)
-        if last_state.get("ready"):
-            return
-        session.sleep(0.4)
-    raise BrowserActError(f"Add members button not ready after filling emails: {last_state}")
+    session.keys("Tab")
+    session.sleep(0.8)
 
 
 def fill_welcome_message(session: BrowserActSession, welcome_message: str) -> None:
     if not welcome_message:
         return
     try:
-        paste_into_field(session, label="Welcome message", text=welcome_message, index=3)
+        welcome_index = wait_for_field_index(session, "Welcome message", timeout_seconds=10)
+        session.run("input", str(welcome_index), welcome_message)
     except BrowserActError as error:
         print(f"Warning: could not fill welcome message: {error}", file=sys.stderr)
 
 
 def set_direct_add_members(session: BrowserActSession, enabled: bool) -> None:
-    session.eval_json(SET_DIRECT_ADD_JS, enabled)
+    result = session.eval_json(SET_DIRECT_ADD_JS, enabled)
+    if not result.get("ok"):
+        print(f"Warning: could not set direct-add option: {result}", file=sys.stderr)
 
 
 def submit_add_members(session: BrowserActSession) -> None:
-    wait_for_submit_ready(session)
     clicked = session.eval_json(CLICK_DIALOG_SUBMIT_JS)
     if not clicked:
-        raise BrowserActError("Could not click the dialog Add members button.")
+        index = find_dialog_footer_add_members_index(session)
+        session.run("click", str(index))
     session.sleep(2)
 
 
-def wait_for_submission_result(session: BrowserActSession, timeout_seconds: float = 45) -> str:
+def wait_for_submission_result(
+    session: BrowserActSession,
+    timeout_seconds: float = 45,
+    *,
+    allow_captcha: bool = True,
+) -> str:
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
         state = session.run("state", check=False)
-        if "recaptcha" in state.lower():
+        lowered = state.lower()
+        if allow_captcha and ("recaptcha" in lowered or "i'm not a robot" in lowered):
             return "captcha_required"
         if not dialog_is_visible(session):
             return "submitted"
-        if any(word in state.lower() for word in ("captcha", "robot")):
+        if allow_captcha and any(word in lowered for word in ("captcha", "robot")):
             return "captcha_required"
-        if any(word in state.lower() for word in ("added", "invited", "sent")):
+        if any(word in lowered for word in ("added", "invited", "sent")):
             return "submitted"
         session.sleep(1)
     return "timeout"
 
 
-def solve_captcha_if_needed(session: BrowserActSession) -> None:
+def solve_captcha_if_needed(session: BrowserActSession) -> bool:
     output = session.run("solve-captcha", check=False)
     if "solved=True" in output or "solved=true" in output.lower():
-        return
-    if "error" in output.lower() and "no captcha" not in output.lower():
-        raise BrowserActError(output)
+        session.sleep(2)
+        return True
+    if "no captcha" in output.lower():
+        return False
+    print(f"Warning: captcha solver returned: {output}", file=sys.stderr)
+    return False
 
 
 def process_batch(
@@ -546,8 +550,6 @@ def process_batch(
         open_add_members_dialog(session)
         print("  Filling member emails...")
         fill_member_emails(session, emails)
-        print("  Waiting for Add members button...")
-        wait_for_submit_ready(session)
         print("  Filling welcome message...")
         fill_welcome_message(session, welcome_message)
         print("  Setting direct-add option...")
@@ -559,9 +561,21 @@ def process_batch(
 
         if result == "captcha_required":
             print("  Solving captcha with BrowserAct...")
-            solve_captcha_if_needed(session)
+            solved = solve_captcha_if_needed(session)
+            if not solved:
+                assist = session.run(
+                    "remote-assist",
+                    "--objective",
+                    "Complete the Google reCAPTCHA and submit Add members",
+                    check=False,
+                )
+                print(assist)
+                raise BrowserActError(
+                    "Captcha requires manual completion. Use the remote-assist link, "
+                    "solve the challenge, click Add members, then re-run the batch."
+                )
             submit_add_members(session)
-            result = wait_for_submission_result(session)
+            result = wait_for_submission_result(session, allow_captcha=False)
 
         if result != "submitted":
             session.eval_json(CLOSE_DIALOG_JS)
@@ -684,12 +698,13 @@ def main() -> int:
         print(f"Wrote {args.results}")
         return 0
 
-    open_args = ["browser", "open", browser_id, members_url]
-    if args.headed:
-        open_args.append("--headed")
-
     if args.login_only:
-        session.run_global(*open_args)
+        ensure_members_page(
+            session,
+            browser_id=browser_id,
+            members_url=members_url,
+            headed=args.headed,
+        )
         assist = session.run("remote-assist", "--objective", "Sign in to Google and open the Google Groups members page")
         print(assist)
         print("Complete Google sign-in in the remote assist window, then press Enter here.")
@@ -697,7 +712,12 @@ def main() -> int:
         session.run_global("session", "close", args.session)
         return 0
 
-    session.run_global(*open_args)
+    ensure_members_page(
+        session,
+        browser_id=browser_id,
+        members_url=members_url,
+        headed=args.headed,
+    )
     wait_for_login(session, members_url, timeout_seconds=120)
 
     batches = chunk_emails(emails, args.batch_size)
