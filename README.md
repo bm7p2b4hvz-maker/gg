@@ -6,13 +6,66 @@ Three options:
 
 | Method | Notification sender | Captcha | Best for |
 |--------|--------------------|---------|----------|
-| **UI automation (recommended)** | `Google Groups <noreply@groups.google.com>` | CapMonster Cloud | Your screenshot flow — native group emails |
+| **BrowserAct UI automation (recommended)** | `Google Groups <noreply@groups.google.com>` | BrowserAct built-in | Persistent browser sessions, captcha assist, remote login |
+| **Playwright UI automation** | `Google Groups <noreply@groups.google.com>` | CapMonster Cloud | Local Playwright-only setup |
 | **Apps Script + Sheet** | Custom email via `MailApp` | None | Simple sheet-based workflow |
 | **Python Admin SDK CLI** | Custom email via Gmail API | None | Large API-driven imports |
 
-## Recommended: UI automation with CapMonster
+## Recommended: BrowserAct UI automation
 
-This automates the same **Members → Add members** screen you use manually. Google sends the standard group notification from `noreply@groups.google.com`.
+Uses the [BrowserAct](https://www.browseract.com) CLI to automate **Members → Add members**. Google sends the standard group notification from `noreply@groups.google.com`. Built-in captcha assistance replaces CapMonster for most flows.
+
+### Setup
+
+```bash
+uv tool install browser-act-cli --python 3.12
+cp config/config.example.env config/.env
+```
+
+Edit `config/.env`:
+
+```env
+GOOGLE_GROUPS_MEMBERS_URL=https://groups.google.com/a/girda.org.in/g/tt/members
+WELCOME_MESSAGE=Welcome to the group!
+BROWSER_ACT_BROWSER_NAME=groups-bulk
+```
+
+Create a BrowserAct browser (one-time):
+
+```bash
+browser-act browser create --name groups-bulk --type chrome --desc "Google Groups bulk member add"
+```
+
+### First-time Google login
+
+```bash
+python scripts/groups_browseract_bulk_add.py --login-only --headed --env-file config/.env
+```
+
+Sign in via the remote-assist link, then press Enter in the terminal.
+
+### Bulk add from CSV
+
+```bash
+python scripts/groups_browseract_bulk_add.py members.csv --headed --env-file config/.env
+```
+
+Useful flags:
+
+| Flag | Purpose |
+|------|---------|
+| `--browser-id ID` | BrowserAct browser to use (overrides env) |
+| `--batch-size 50` | Emails per Add members dialog submission |
+| `--welcome-message "..."` | Message shown in the Google Groups UI |
+| `--direct-add` | Enable "Directly add members" (skip invite acceptance) |
+| `--delay 3` | Pause between batches |
+| `--dry-run` | Validate CSV without opening the dialog |
+
+---
+
+## Playwright UI automation (CapMonster)
+
+This automates the same **Members → Add members** screen using Playwright locally. Google sends the standard group notification from `noreply@groups.google.com`.
 
 ### Setup
 
@@ -113,9 +166,10 @@ Requires a service account with domain-wide delegation. Sends custom HTML welcom
 
 ```
 scripts/
-  groups_ui_bulk_add.py   # Playwright + CapMonster (noreply@groups.google.com)
-  capmonster_client.py    # CapMonster Cloud API client
-  bulk_add_members.py     # Admin SDK bulk CLI
+  groups_browseract_bulk_add.py  # BrowserAct CLI (recommended)
+  groups_ui_bulk_add.py          # Playwright + CapMonster
+  capmonster_client.py           # CapMonster Cloud API client
+  bulk_add_members.py            # Admin SDK bulk CLI
 apps-script/              # Google Sheet automation
 templates/                # Custom welcome email HTML (Admin SDK path)
 config/                   # Environment config
