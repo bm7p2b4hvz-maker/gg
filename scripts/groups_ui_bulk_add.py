@@ -442,7 +442,7 @@ def field_contains_text(page: Page, label: str, text: str) -> bool:
     return first_line in current or current in text
 
 
-DIALOG_HAS_EMAILS_JS = """
+MEMBERS_STATE_JS = """
 (emails) => {
   const dialog =
     document.querySelector('[data-gg-dialog="add-members"]') ||
@@ -450,22 +450,92 @@ DIALOG_HAS_EMAILS_JS = """
       const text = el.innerText || '';
       return text.includes('Group members') && text.includes('Welcome message');
     });
-  if (!dialog) return { open: false, found: [] };
+  if (!dialog) return { open: false, committed: false };
+
+  const field =
+    dialog.querySelector('[data-gg-field="Group members"]') ||
+    Array.from(
+      dialog.querySelectorAll(
+        'textarea, input:not([type="hidden"]):not([type="checkbox"]), [contenteditable="true"], [role="textbox"]'
+      )
+    ).find((el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+
+  const fieldValue = field
+    ? (field.value || field.textContent || field.innerText || '').trim()
+    : '';
+
+  const chipHints = Array.from(
+    dialog.querySelectorAll(
+      '[aria-label*="@"], [data-email], [data-value*="@"], [data-chip], [role="option"]'
+    )
+  ).filter((el) => {
+    const hint =
+      el.getAttribute('aria-label') ||
+      el.getAttribute('data-email') ||
+      el.getAttribute('data-value') ||
+      el.textContent ||
+      '';
+    return hint.includes('@');
+  });
+
+  const removeButtons = Array.from(
+    dialog.querySelectorAll('[aria-label*="Remove"], [aria-label*="remove"]')
+  ).filter((el) => {
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  });
+
   const body = dialog.innerText || '';
-  const found = emails.filter((email) => body.includes(email));
-  return { open: true, found, count: found.length };
+  const foundInText = emails.filter((email) => body.includes(email));
+
+  const buttons = Array.from(dialog.querySelectorAll('button, [role="button"]')).filter((btn) => {
+    const label = (btn.innerText || btn.textContent || '').trim();
+    return label === 'Add members';
+  });
+  const submit = buttons[buttons.length - 1];
+  const submitEnabled = Boolean(
+    submit &&
+      submit.getAttribute('aria-disabled') !== 'true' &&
+      !submit.disabled
+  );
+
+  const chipCount = Math.max(chipHints.length, removeButtons.length);
+  const committed =
+    submitEnabled ||
+    (fieldValue.length === 0 &&
+      (chipCount > 0 || foundInText.length >= Math.min(emails.length, 1)));
+
+  return {
+    open: true,
+    committed,
+    fieldValue: fieldValue.slice(0, 120),
+    chipCount,
+    foundInText: foundInText.length,
+    submitEnabled,
+  };
 }
 """
 
 
-def members_visible_in_dialog(page: Page, text: str) -> bool:
+def get_members_state(page: Page, emails: list[str]) -> dict:
     if not dialog_is_visible(page):
-        return False
+        return {"open": False, "committed": False}
+    return page.evaluate(MEMBERS_STATE_JS, emails)
+
+
+def members_committed(page: Page, emails: list[str]) -> bool:
+    state = get_members_state(page, emails)
+    return bool(state.get("open")) and bool(state.get("committed"))
+
+
+def members_visible_in_dialog(page: Page, text: str) -> bool:
     emails = [line.strip() for line in text.splitlines() if line.strip()]
     if not emails:
         return False
-    result = page.evaluate(DIALOG_HAS_EMAILS_JS, emails)
-    return bool(result.get("open")) and result.get("count", 0) >= 1
+    return members_committed(page, emails)
 
 
 def paste_accepted(page: Page, *, label: str, text: str) -> bool:
@@ -475,9 +545,29 @@ def paste_accepted(page: Page, *, label: str, text: str) -> bool:
 
 
 def commit_member_input(page: Page) -> None:
-    """Blur the members field so Google converts pasted text into email chips."""
+    """Commit pasted addresses into chips and move focus out of the members field."""
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(500)
     page.keyboard.press("Tab")
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(800)
+
+
+def wait_for_members_committed(page: Page, emails: list[str], timeout_seconds: float = 20) -> None:
+    deadline = time.time() + timeout_seconds
+    last_state: dict = {}
+    while time.time() < deadline:
+        last_state = get_members_state(page, emails)
+        if last_state.get("committed"):
+            return
+        if not last_state.get("open"):
+            raise RuntimeError("Add members dialog closed while waiting for email chips.")
+        if last_state.get("fieldValue"):
+            commit_member_input(page)
+        page.wait_for_timeout(400)
+    raise RuntimeError(
+        "Member emails were pasted but never committed to chips: "
+        f"{last_state}"
+    )
 
 
 def paste_via_simulated_event(page: Page, *, label: str, text: str) -> bool:
@@ -616,15 +706,11 @@ def fill_member_emails(page: Page, emails: list[str]) -> None:
     email_blob = "\n".join(emails)
     get_add_members_dialog(page).wait_for(state="visible", timeout=10000)
 
-    if members_visible_in_dialog(page, email_blob):
+    if members_committed(page, emails):
         return
 
     paste_into_field(page, label="Group members", text=email_blob, index=0)
-
-    if not members_visible_in_dialog(page, email_blob):
-        raise RuntimeError(
-            f"Email chip not visible after paste. Expected one of: {emails}"
-        )
+    wait_for_members_committed(page, emails)
 
 
 SUBMIT_READY_JS = """
@@ -709,18 +795,16 @@ def set_direct_add_members(page: Page, enabled: bool) -> None:
 
 
 def wait_for_submit_ready(page: Page) -> None:
-    deadline = time.time() + 20
+    deadline = time.time() + 25
+    last_state: dict = {}
     while time.time() < deadline:
-        state = page.evaluate(SUBMIT_READY_JS)
-        if state.get("ready"):
-            return
-        if state.get("hasEmail") and state.get("buttonCount", 0) > 0:
-            # Google Material buttons are often clickable before Playwright reports enabled.
+        last_state = page.evaluate(SUBMIT_READY_JS)
+        if last_state.get("ready"):
             return
         page.wait_for_timeout(400)
     raise RuntimeError(
         "Add members button not ready after filling emails: "
-        f"{page.evaluate(SUBMIT_READY_JS)}"
+        f"{last_state}"
     )
 
 
@@ -809,6 +893,8 @@ def process_batch(
         if not dialog_is_visible(page):
             raise RuntimeError("Add members dialog closed after filling emails.")
 
+        print("  Waiting for Add members button...")
+        wait_for_submit_ready(page)
         print("  Filling welcome message...")
         fill_welcome_message(page, welcome_message)
         print("  Setting direct-add option...")
